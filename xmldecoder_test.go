@@ -2,6 +2,8 @@ package goxml
 
 import (
 	"encoding/xml"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -93,7 +95,7 @@ func TestXMLPrefixAttribute(t *testing.T) {
 	elt := NewElement()
 	elt.Name = "e"
 	elt.SetAttribute(xml.Attr{Name: xml.Name{Space: "http://www.w3.org/XML/1998/namespace", Local: "xml:id"}, Value: "a"})
-	if got, want := elt.toxml(map[string]bool{}), `<e xml:id="a" />`; got != want {
+	if got, want := elt.ToXML(), `<e xml:id="a" />`; got != want {
 		t.Errorf("got %s, want %s", got, want)
 	}
 }
@@ -196,6 +198,245 @@ func TestEscapeAttribute(t *testing.T) {
 	want := `<data name="AO &quot;Banana&quot; &amp; Co &lt;3" other="it's fine" />`
 	if got := root.ToXML(); got != want {
 		t.Errorf("ToXML: got %s, want %s", got, want)
+	}
+}
+
+// namespaceTests are documents with their serialization.
+var namespaceTests = []struct {
+	name, input, want string
+}{
+	{"same URI, prefix and default", `<out><w:foo xmlns:w="u"><yyy xmlns="u"/></w:foo></out>`, `<out><w:foo xmlns:w="u"><yyy xmlns="u" /></w:foo></out>`},
+	{"two prefixes on one element", `<r xmlns="u" xmlns:p="u"><a p:x="1"/></r>`, `<r xmlns="u" xmlns:p="u"><a p:x="1" /></r>`},
+	{"attribute prefix", `<r xmlns:p="u"><a p:x="1"/></r>`, `<r xmlns:p="u"><a p:x="1" /></r>`},
+	{"prefix bound again", `<r xmlns:p="u"><a xmlns:p="v"><p:b/></a><p:c/></r>`, `<r xmlns:p="u"><a xmlns:p="v"><p:b /></a><p:c /></r>`},
+	{"siblings", `<r><p:a xmlns:p="u"/><p:b xmlns:p="u"/></r>`, `<r><p:a xmlns:p="u" /><p:b xmlns:p="u" /></r>`},
+	{"default namespace removed", `<r xmlns="u"><a xmlns=""><b/></a><c/></r>`, `<r xmlns="u"><a xmlns=""><b /></a><c /></r>`},
+	{"redundant declaration", `<r xmlns:p="u"><p:a xmlns:p="u"/></r>`, `<r xmlns:p="u"><p:a /></r>`},
+	{"attributes differ in prefix only", `<r xmlns:p="u" xmlns:q="v" x="1" p:x="2" q:x="3"/>`, `<r xmlns:p="u" xmlns:q="v" x="1" p:x="2" q:x="3" />`},
+	{"declaration after use", `<p:r p:x="1" xmlns:p="u"/>`, `<p:r xmlns:p="u" p:x="1" />`},
+	{"xml prefix", `<r xml:lang="de"><a xml:space="preserve"/></r>`, `<r xml:lang="de"><a xml:space="preserve" /></r>`},
+	{"URI with special characters", `<r xmlns="u?a=1&amp;b=&quot;2"/>`, `<r xmlns="u?a=1&amp;b=&quot;2" />`},
+	{"local name xmlns", `<r xmlns:p="u" p:xmlns="1"/>`, `<r xmlns:p="u" p:xmlns="1" />`},
+	{"undeclared prefix", `<r x="1" q:x="2"><p:a/></r>`, `<r x="1" q:x="2"><p:a /></r>`},
+}
+
+// parseString parses a document that must be free of errors.
+func parseString(t *testing.T, input string) *XMLDocument {
+	t.Helper()
+	doc, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("Parse(%s): %v", input, err)
+	}
+	return doc
+}
+
+// names lists the names of all elements and attributes below n with prefix and
+// namespace URI.
+func names(n XMLNode) string {
+	var sb strings.Builder
+	if elt, ok := n.(*Element); ok {
+		fmt.Fprintf(&sb, "<%s|%s|%s", elt.Prefix, elt.Name, elt.Namespaces[elt.Prefix])
+		for _, a := range elt.Attributes() {
+			fmt.Fprintf(&sb, " @%s|%s|%s", a.Prefix, a.Name, a.Namespace)
+		}
+		sb.WriteString(">")
+	}
+	for _, child := range n.Children() {
+		sb.WriteString(names(child))
+	}
+	return sb.String()
+}
+
+// The loops in the following tests reveal results that depend on the order of
+// a map iteration.
+const repeat = 100
+
+func TestNamespaceSerialization(t *testing.T) {
+	for _, tc := range namespaceTests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range repeat {
+				if got := parseString(t, tc.input).ToXML(); got != tc.want {
+					t.Fatalf("ToXML(%s)\n got %s\nwant %s", tc.input, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestNamespaceRoundTrip(t *testing.T) {
+	for _, tc := range namespaceTests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range repeat {
+				doc := parseString(t, tc.input)
+				again := parseString(t, doc.ToXML())
+				if got, want := names(again), names(doc); got != want {
+					t.Fatalf("round trip of %s\n got %s\nwant %s", tc.input, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestParsePrefixes(t *testing.T) {
+	testdata := []struct{ input, want string }{
+		{`<r xmlns="u" xmlns:p="u" xmlns:q="u"><p:a q:x="1" y="2"/><b/></r>`, `<|r|u><p|a|u @q|x|u @|y|><|b|u>`},
+		{`<r xml:lang="de"/>`, `<|r| @xml|lang|http://www.w3.org/XML/1998/namespace>`},
+		{`<p:r q:x="1"/>`, `<p|r| @q|x|q>`},
+	}
+	for _, tc := range testdata {
+		for range repeat {
+			if got := names(parseString(t, tc.input)); got != tc.want {
+				t.Fatalf("names in %s\n got %s\nwant %s", tc.input, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestParseTagMismatch(t *testing.T) {
+	testdata := []struct{ input, want string }{
+		{`<a></b>`, `XML syntax error on line 1: element <a> closed by </b>`},
+		{"<a>\n<b>\n</a>", `XML syntax error on line 3: element <b> closed by </a>`},
+		{`<p:a></a>`, `XML syntax error on line 1: element <a> in space p closed by </a> in space ""`},
+		{`<a xmlns:p="u" xmlns:q="u"><p:b></q:b></a>`, `XML syntax error on line 1: element <b> in space p closed by </b> in space q`},
+		{`<a/></a>`, `XML syntax error on line 1: unexpected end element </a>`},
+		{`<a>`, `XML syntax error on line 1: unexpected EOF`},
+	}
+	for _, tc := range testdata {
+		_, err := Parse(strings.NewReader(tc.input))
+		if err == nil {
+			t.Errorf("Parse(%q): expected an error", tc.input)
+			continue
+		}
+		var syntaxError *xml.SyntaxError
+		if !errors.As(err, &syntaxError) || err.Error() != tc.want {
+			t.Errorf("Parse(%q)\n got %v\nwant %s", tc.input, err, tc.want)
+		}
+	}
+}
+
+// TestNamespaceConstructed checks elements that were not created by Parse.
+func TestNamespaceConstructed(t *testing.T) {
+	newElement := func(prefix, name string, namespaces ...string) *Element {
+		elt := NewElement()
+		elt.Prefix, elt.Name = prefix, name
+		for i := 0; i < len(namespaces); i += 2 {
+			elt.Namespaces[namespaces[i]] = namespaces[i+1]
+		}
+		return elt
+	}
+	set := func(elt *Element, space, local, value string) {
+		elt.SetAttribute(xml.Attr{Name: xml.Name{Space: space, Local: local}, Value: value})
+	}
+	testdata := []struct {
+		name  string
+		build func() *Element
+		want  string
+	}{
+		{"inherited by the child", func() *Element {
+			r := newElement("p", "r", "p", "u", "", "d")
+			r.Append(newElement("p", "a"))
+			r.Append(newElement("", "b"))
+			return r
+		}, `<p:r xmlns="d" xmlns:p="u"><p:a /><b /></p:r>`},
+		{"no default namespace for attributes", func() *Element {
+			r := newElement("", "r", "", "u")
+			set(r, "u", "x", "1")
+			return r
+		}, `<r xmlns="u" xmlns:ns0="u" ns0:x="1" />`},
+		{"first of several prefixes", func() *Element {
+			r := newElement("", "r", "", "u", "q", "u", "p", "u")
+			set(r, "u", "x", "1")
+			return r
+		}, `<r xmlns="u" xmlns:p="u" xmlns:q="u" p:x="1" />`},
+		{"attribute prefix from the parent", func() *Element {
+			r, a := newElement("", "r", "p", "u"), newElement("", "a")
+			set(a, "u", "x", "1")
+			r.Append(a)
+			return r
+		}, `<r xmlns:p="u"><a p:x="1" /></r>`},
+		{"undeclared attribute prefix", func() *Element {
+			r := newElement("", "r")
+			set(r, "u", "p:x", "1")
+			return r
+		}, `<r xmlns:p="u" p:x="1" />`},
+		{"conflicting prefixes", func() *Element {
+			r := newElement("p", "r", "p", "u")
+			set(r, "v", "p:x", "1")
+			set(r, "w", "q:x", "2")
+			set(r, "z", "q:x", "3")
+			return r
+		}, `<p:r xmlns:ns0="v" xmlns:ns1="z" xmlns:p="u" xmlns:q="w" ns0:x="1" q:x="2" ns1:x="3" />`},
+		{"replaced attribute", func() *Element {
+			r := newElement("", "r", "p", "u")
+			set(r, "u", "x", "1")
+			set(r, "u", "x", "2")
+			set(r, "", "x", "3")
+			set(r, "", "p:x", "4")
+			return r
+		}, `<r xmlns:p="u" x="3" p:x="4" />`},
+		{"same local name without and with namespace", func() *Element {
+			r := newElement("", "r")
+			set(r, "u", "x", "1")
+			set(r, "", "x", "2")
+			return r
+		}, `<r xmlns:ns0="u" ns0:x="1" x="2" />`},
+		{"appended attributes", func() *Element {
+			r := newElement("", "r")
+			r.Append(Attribute{Name: "x", Prefix: "p", Namespace: "u", Value: "1"})
+			r.Append(&Attribute{Name: "y", Prefix: "p", Namespace: "u", Value: "2"})
+			return r
+		}, `<r xmlns:p="u" p:x="1" p:y="2" />`},
+		{"declarations as attributes", func() *Element {
+			r := newElement("p", "r", "p", "u")
+			set(r, "", "xmlns:p", "u")
+			set(r, "", "xmlns", "d")
+			set(r, "xmlns", "q", "v")
+			set(r, "v", "q:x", "1")
+			return r
+		}, `<p:r xmlns="d" xmlns:p="u" xmlns:q="v" q:x="1" />`},
+	}
+	for _, tc := range testdata {
+		t.Run(tc.name, func(t *testing.T) {
+			for range repeat {
+				got := tc.build().ToXML()
+				if got != tc.want {
+					t.Fatalf("\n got %s\nwant %s", got, tc.want)
+				}
+				if again := parseString(t, got).ToXML(); again != got {
+					t.Fatalf("round trip\n got %s\nwant %s", again, got)
+				}
+			}
+		})
+	}
+}
+
+// TestNamespacePartOfTree checks that elements serialized without their
+// ancestors declare the namespaces they get from there.
+func TestNamespacePartOfTree(t *testing.T) {
+	const input = `<r xmlns:p="u"><p:a p:x="1"/><b xmlns="v"/>text</r>`
+	const wantInner = `<p:a xmlns:p="u" p:x="1" /><b xmlns="v" xmlns:p="u" />text`
+	for range repeat {
+		root, err := parseString(t, input).Root()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := root.InnerXML(); got != wantInner {
+			t.Fatalf("InnerXML\n got %s\nwant %s", got, wantInner)
+		}
+	}
+
+	// The child has no namespace declarations of its own.
+	parent, child := NewElement(), NewElement()
+	parent.Name, child.Name = "r", "a"
+	parent.Namespaces["p"] = "u"
+	child.Prefix = "p"
+	parent.Append(child)
+	const want = `<p:a xmlns:p="u" />`
+	if got := child.ToXML(); got != want {
+		t.Errorf("ToXML: got %s, want %s", got, want)
+	}
+	if got := parent.InnerXML(); got != want {
+		t.Errorf("InnerXML: got %s, want %s", got, want)
 	}
 }
 

@@ -4,10 +4,15 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 )
+
+// xmlNamespace is bound to the prefix xml by definition, without a declaration.
+const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
 
 var (
 	// Attribute values are delimited by double quotes, so " must be escaped in
@@ -82,7 +87,7 @@ func NewID() int {
 
 // XMLNode is one of Document, Element, CharData, ProcInst, Comment, NamespaceNode
 type XMLNode interface {
-	toxml(map[string]bool) string
+	toxml(nsScope) string
 	setParent(XMLNode)
 	getID() int
 	// GetID returns a unique integer identifier for this node.
@@ -154,8 +159,47 @@ func (a Attribute) GetID() int {
 }
 
 // toxml returns the XML representation of the attribute.
-func (a Attribute) toxml(namespacePrinted map[string]bool) string {
-	return a.Name + "=\"" + EscapeAttr(a.Value) + "\""
+func (a Attribute) toxml(scope nsScope) string {
+	name := a.Name
+	if a.Prefix != "" && !strings.Contains(name, ":") {
+		name = a.Prefix + ":" + name
+	}
+	return name + "=\"" + EscapeAttr(a.Value) + "\""
+}
+
+// attribute is an attribute as stored in an element. The prefix is either in
+// the field prefix (parsed attributes) or part of Name.Local (attributes set
+// with SetAttribute); use split to get at it.
+type attribute struct {
+	xml.Attr
+	prefix string
+}
+
+// split returns the prefix and the local part of the attribute name.
+func (a attribute) split() (prefix, local string) {
+	if a.prefix != "" {
+		return a.prefix, a.Name.Local
+	}
+	if before, after, ok := strings.Cut(a.Name.Local, ":"); ok && before != "" && after != "" {
+		return before, after
+	}
+	return "", a.Name.Local
+}
+
+// declaration reports whether a is a namespace declaration and returns the
+// declared prefix. The parser never stores these as attributes, but they can be
+// set with SetAttribute.
+func (a attribute) declaration() (prefix string, ok bool) {
+	if a.Name.Space == "xmlns" {
+		return a.Name.Local, true
+	}
+	if a.Name.Space != "" {
+		return "", false
+	}
+	if a.Name.Local == "xmlns" {
+		return "", true
+	}
+	return strings.CutPrefix(a.Name.Local, "xmlns:")
 }
 
 // Element represents an XML element
@@ -166,7 +210,7 @@ type Element struct {
 	Parent     XMLNode
 	Namespaces map[string]string
 	children   []XMLNode
-	attributes []xml.Attr
+	attributes []attribute
 	attrCache  []*Attribute // cached Attribute objects with stable IDs
 	Line       int
 	Pos        int
@@ -205,28 +249,10 @@ func (elt *Element) appendStringvalue(sb *strings.Builder) {
 func (elt *Element) Append(n XMLNode) {
 	switch t := n.(type) {
 	case Attribute:
-		for i, attr := range elt.attributes {
-			if attr.Name.Local == t.Name && attr.Name.Space == t.Namespace {
-				elt.attributes[i].Value = t.Value
-				return
-			}
-		}
-		elt.attributes = append(elt.attributes, xml.Attr{
-			Name:  xml.Name{Local: t.Name, Space: t.Namespace},
-			Value: t.Value,
-		})
+		elt.appendAttribute(&t)
 		return
 	case *Attribute:
-		for i, attr := range elt.attributes {
-			if attr.Name.Local == t.Name && attr.Name.Space == t.Namespace {
-				elt.attributes[i].Value = t.Value
-				return
-			}
-		}
-		elt.attributes = append(elt.attributes, xml.Attr{
-			Name:  xml.Name{Local: t.Name, Space: t.Namespace},
-			Value: t.Value,
-		})
+		elt.appendAttribute(t)
 		return
 	case CharData:
 		// combine string cdata string if necessary
@@ -256,34 +282,86 @@ func (elt *Element) Children() []XMLNode {
 	return elt.children
 }
 
+// appendAttribute adds a to the attributes of elt or changes the value of the
+// attribute with the same name.
+func (elt *Element) appendAttribute(a *Attribute) {
+	attr := attribute{Attr: xml.Attr{
+		Name:  xml.Name{Local: a.Name, Space: a.Namespace},
+		Value: a.Value,
+	}}
+	if a.Namespace != "" && !strings.Contains(a.Name, ":") {
+		attr.prefix = a.Prefix
+	}
+	elt.attrCache = nil // invalidate cache
+	for i, cur := range elt.attributes {
+		if elt.sameName(cur, attr) {
+			elt.attributes[i].Value = a.Value
+			return
+		}
+	}
+	elt.attributes = append(elt.attributes, attr)
+}
+
+// sameName reports whether a and b have the same expanded name. A name that
+// carries a prefix but no namespace is resolved with the namespaces of elt.
+func (elt *Element) sameName(a, b attribute) bool {
+	aPrefix, aLocal := a.split()
+	bPrefix, bLocal := b.split()
+	if aLocal != bLocal {
+		return false
+	}
+	aSpace, bSpace := a.Name.Space, b.Name.Space
+	if aPrefix != "" && aPrefix == bPrefix && (aSpace == "" || bSpace == "") {
+		return true
+	}
+	if aSpace == "" && aPrefix != "" {
+		aSpace = elt.Namespaces[aPrefix]
+	}
+	if bSpace == "" && bPrefix != "" {
+		bSpace = elt.Namespaces[bPrefix]
+	}
+	if aSpace == "" && bSpace == "" {
+		return aPrefix == bPrefix
+	}
+	return aSpace == bSpace
+}
+
+// attributePrefix returns the prefix for an attribute in the namespace uri:
+// of all prefixes bound to uri the first in alphabetical order, or "" if there
+// is none. The default namespace does not apply to attributes.
+func attributePrefix(namespaces map[string]string, uri string) string {
+	if uri == "" {
+		return ""
+	}
+	if uri == xmlNamespace {
+		return "xml"
+	}
+	found := ""
+	for prefix, ns := range namespaces {
+		if ns == uri && prefix != "" && (found == "" || prefix < found) {
+			found = prefix
+		}
+	}
+	return found
+}
+
 // SetAttribute appends attr to the list of attributes of elt. If an attribute
 // of this name already exists, the existing one will be discarded.
 func (elt *Element) SetAttribute(attr xml.Attr) {
-	var newAttributes = make([]xml.Attr, 0, len(elt.attributes)+1)
+	var newAttributes = make([]attribute, 0, len(elt.attributes)+1)
 	// add all attributes except the one to be replaced
 	for _, curattr := range elt.attributes {
-		if curattr.Name != attr.Name {
+		if !elt.sameName(curattr, attribute{Attr: attr}) {
 			newAttributes = append(newAttributes, curattr)
 		}
 	}
 	// add the new attribute, unless its name already carries a prefix
-	if attr.Name.Space != "" && !strings.Contains(attr.Name.Local, ":") {
-		attrPrefix := ""
-		if attr.Name.Space == "http://www.w3.org/XML/1998/namespace" {
-			attrPrefix = "xml"
-		} else {
-			for k, v := range elt.Namespaces {
-				if v == attr.Name.Space {
-					attrPrefix = k
-					break
-				}
-			}
-		}
-		if attrPrefix != "" {
-			attr.Name.Local = attrPrefix + ":" + attr.Name.Local
+	if !strings.Contains(attr.Name.Local, ":") {
+		if prefix := attributePrefix(elt.Namespaces, attr.Name.Space); prefix != "" {
+			attr.Name.Local = prefix + ":" + attr.Name.Local
 		}
 	}
-	newAttributes = append(newAttributes, attr)
+	newAttributes = append(newAttributes, attribute{Attr: attr})
 	elt.attributes = newAttributes
 	elt.attrCache = nil // invalidate cache
 }
@@ -301,20 +379,12 @@ func (elt *Element) Attributes() []*Attribute {
 			Name:      xmlattr.Name.Local,
 			Value:     xmlattr.Value,
 			Namespace: xmlattr.Name.Space,
+			Prefix:    xmlattr.prefix,
 			Parent:    elt,
 		}
-		if strings.Contains(xmlattr.Name.Local, ":") {
-			// SetAttribute already stored the prefix in the name.
-		} else if xmlattr.Name.Space == "http://www.w3.org/XML/1998/namespace" {
-			// The xml prefix is bound by definition and never
-			// appears among the namespace declarations.
-			attr.Prefix = "xml"
-		} else {
-			for k, v := range elt.Namespaces {
-				if v == xmlattr.Name.Space {
-					attr.Prefix = k
-				}
-			}
+		// SetAttribute stores the prefix in the name.
+		if attr.Prefix == "" && !strings.Contains(attr.Name, ":") {
+			attr.Prefix = attributePrefix(elt.Namespaces, attr.Namespace)
 		}
 		attribs = append(attribs, attr)
 	}
@@ -336,55 +406,193 @@ func (elt *Element) GetID() int {
 	return elt.ID
 }
 
+// nsScope holds the namespace bindings at one point of the serialization.
+type nsScope struct {
+	// declared has the bindings that are in effect in the output, prefix to
+	// URI. It is shared between siblings and must not be changed.
+	declared map[string]string
+	// outer has the bindings of the ancestors that are not part of the output,
+	// when only a part of a tree is serialized.
+	outer map[string]string
+}
+
+// newScope returns the scope for serializing a part of a tree without its
+// ancestors, which are parent and the elements above it.
+func newScope(parent XMLNode) nsScope {
+	outer := make(map[string]string)
+	for elt, ok := parent.(*Element); ok && elt != nil; elt, ok = elt.Parent.(*Element) {
+		for prefix, uri := range elt.Namespaces {
+			if _, exists := outer[prefix]; !exists {
+				outer[prefix] = uri
+			}
+		}
+	}
+	return nsScope{
+		declared: map[string]string{"xml": xmlNamespace},
+		outer:    outer,
+	}
+}
+
 // ToXML returns a valid XML document
 func (elt *Element) ToXML() string {
-	return elt.toxml(make(map[string]bool))
+	return elt.toxml(newScope(elt.Parent))
 }
 
 // InnerXML returns the XML representation of the children of this element.
+// Each child declares all the namespaces it needs.
 func (elt *Element) InnerXML() string {
 	var sb strings.Builder
+	scope := newScope(elt)
 	for _, child := range elt.children {
-		sb.WriteString(child.toxml(make(map[string]bool)))
+		sb.WriteString(child.toxml(scope))
 	}
 	return sb.String()
 }
 
-func (elt *Element) toxml(namespacePrinted map[string]bool) string {
-	var sb strings.Builder
-	sb.WriteRune('<')
+// startTag collects the namespace declarations of a start tag.
+type startTag struct {
+	elt      *Element
+	scope    nsScope           // the scope inside of the element
+	added    map[string]string // declarations to write, nil if there are none
+	prefixes []string          // prefixes used by the names in the tag
+}
+
+// declare binds prefix to uri, unless this binding is already in effect.
+func (st *startTag) declare(prefix, uri string) {
+	if st.scope.declared[prefix] == uri {
+		return
+	}
+	if st.added == nil {
+		st.added = make(map[string]string)
+		st.scope.declared = maps.Clone(st.scope.declared)
+	}
+	st.added[prefix] = uri
+	st.scope.declared[prefix] = uri
+}
+
+// inherit declares prefix if its binding comes from an ancestor that is not
+// part of the output.
+func (st *startTag) inherit(prefix string) {
+	if _, ok := st.scope.declared[prefix]; ok {
+		return
+	}
+	if uri, ok := st.scope.outer[prefix]; ok {
+		st.declare(prefix, uri)
+	}
+}
+
+// attributeName returns the name to write for att and declares its prefix if
+// necessary.
+func (st *startTag) attributeName(att attribute) string {
+	prefix, local := att.split()
+	uri := att.Name.Space
+	switch {
+	case uri == xmlNamespace:
+		return "xml:" + local
+	case uri == "" && prefix == "":
+		return local
+	case uri == "":
+		// Only the prefix is known, its binding has to come from the context.
+		st.inherit(prefix)
+	default:
+		prefix = st.bind(prefix, uri)
+	}
+	st.prefixes = append(st.prefixes, prefix)
+	return prefix + ":" + local
+}
+
+// bind makes sure that an attribute prefix is bound to uri and returns this
+// prefix. It is the given one, unless that is empty or has another meaning in
+// the same start tag.
+func (st *startTag) bind(prefix, uri string) string {
+	if prefix != "" {
+		cur, bound := st.scope.declared[prefix]
+		if cur == uri {
+			return prefix
+		}
+		if !bound && prefix == uri {
+			// The parser reports an undeclared prefix as the namespace. Such
+			// a name is written as it was read.
+			return prefix
+		}
+		_, own := st.elt.Namespaces[prefix]
+		_, added := st.added[prefix]
+		if !own && !added && prefix != "xml" && prefix != "xmlns" && !slices.Contains(st.prefixes, prefix) {
+			st.declare(prefix, uri)
+			return prefix
+		}
+	}
+	if prefix = attributePrefix(st.scope.declared, uri); prefix != "" {
+		return prefix
+	}
+	if prefix = attributePrefix(st.scope.outer, uri); prefix != "" {
+		if _, bound := st.scope.declared[prefix]; !bound && !slices.Contains(st.prefixes, prefix) {
+			st.declare(prefix, uri)
+			return prefix
+		}
+	}
+	for i := 0; ; i++ {
+		prefix = fmt.Sprintf("ns%d", i)
+		if _, bound := st.scope.outer[prefix]; bound {
+			continue
+		}
+		if _, bound := st.scope.declared[prefix]; !bound && !slices.Contains(st.prefixes, prefix) {
+			st.declare(prefix, uri)
+			return prefix
+		}
+	}
+}
+
+func (elt *Element) toxml(scope nsScope) string {
 	eltname := elt.Name
 	if elt.Prefix != "" {
 		eltname = elt.Prefix + ":" + eltname
 	}
-	sb.WriteString(eltname)
 
-	// Sort namespace prefixes for deterministic output.
-	nsPrefixes := make([]string, 0, len(elt.Namespaces))
-	for prefix := range elt.Namespaces {
-		nsPrefixes = append(nsPrefixes, prefix)
+	// Element.Namespaces has all namespaces in scope for a parsed element, but
+	// possibly only some of them for others. Therefore a missing prefix means
+	// "same as in the parent element".
+	st := startTag{elt: elt, scope: scope, prefixes: []string{elt.Prefix}}
+	for prefix, uri := range elt.Namespaces {
+		// These two cannot be declared.
+		if prefix != "xml" && prefix != "xmlns" {
+			st.declare(prefix, uri)
+		}
 	}
-	sort.Strings(nsPrefixes)
-	for _, prefix := range nsPrefixes {
-		ns := elt.Namespaces[prefix]
-		if _, ok := namespacePrinted[ns]; !ok {
-			namespacePrinted[ns] = true
-			if prefix == "" {
-				prefix = "xmlns"
-			} else {
-				prefix = "xmlns:" + prefix
+	for _, att := range elt.attributes {
+		if prefix, ok := att.declaration(); ok {
+			if _, own := elt.Namespaces[prefix]; !own {
+				st.declare(prefix, att.Value)
 			}
-			sb.WriteByte(' ')
-			sb.WriteString(prefix)
-			sb.WriteString("=\"")
-			sb.WriteString(ns)
-			sb.WriteByte('"')
+		}
+	}
+	st.inherit(elt.Prefix)
+	attnames := make([]string, len(elt.attributes)) // "" for declarations
+	for i, att := range elt.attributes {
+		if _, ok := att.declaration(); !ok {
+			attnames[i] = st.attributeName(att)
 		}
 	}
 
-	for _, att := range elt.attributes {
+	var sb strings.Builder
+	sb.WriteByte('<')
+	sb.WriteString(eltname)
+	// Sort namespace prefixes for deterministic output.
+	for _, prefix := range slices.Sorted(maps.Keys(st.added)) {
+		if prefix == "" {
+			sb.WriteString(" xmlns=\"")
+		} else {
+			sb.WriteString(" xmlns:" + prefix + "=\"")
+		}
+		sb.WriteString(EscapeAttr(st.added[prefix]))
+		sb.WriteByte('"')
+	}
+	for i, att := range elt.attributes {
+		if attnames[i] == "" {
+			continue
+		}
 		sb.WriteByte(' ')
-		sb.WriteString(att.Name.Local)
+		sb.WriteString(attnames[i])
 		sb.WriteString("=\"")
 		sb.WriteString(EscapeAttr(att.Value))
 		sb.WriteByte('"')
@@ -395,7 +603,7 @@ func (elt *Element) toxml(namespacePrinted map[string]bool) string {
 	}
 	sb.WriteString(">")
 	for _, child := range elt.children {
-		sb.WriteString(child.toxml(namespacePrinted))
+		sb.WriteString(child.toxml(st.scope))
 	}
 	sb.WriteString("</")
 	sb.WriteString(eltname)
@@ -410,7 +618,7 @@ type CharData struct {
 }
 
 // toxml returns the XML representation of the string.
-func (cd CharData) toxml(namespacePrinted map[string]bool) string {
+func (cd CharData) toxml(scope nsScope) string {
 	return EscapeText(string(cd.Contents))
 }
 
@@ -440,7 +648,7 @@ type Comment struct {
 }
 
 // toxml returns the XML representation of the comment.
-func (cmt Comment) toxml(namespacePrinted map[string]bool) string {
+func (cmt Comment) toxml(scope nsScope) string {
 	return "<!--" + cmt.Contents + "-->"
 }
 
@@ -471,7 +679,7 @@ type ProcInst struct {
 }
 
 // toxml returns the XML representation of the string.
-func (pi ProcInst) toxml(namespacePrinted map[string]bool) string {
+func (pi ProcInst) toxml(scope nsScope) string {
 	return "<?" + pi.Target + " " + string(pi.Inst) + "?>"
 }
 
@@ -501,7 +709,7 @@ type NamespaceNode struct {
 	URI    string // namespace URI
 }
 
-func (ns NamespaceNode) toxml(namespacePrinted map[string]bool) string {
+func (ns NamespaceNode) toxml(scope nsScope) string {
 	return "" // namespace nodes have no XML serialization
 }
 
@@ -566,7 +774,7 @@ func (xr *XMLDocument) Root() (*Element, error) {
 
 // ToXML returns a valid XML document
 func (xr *XMLDocument) ToXML() string {
-	return xr.toxml(make(map[string]bool))
+	return xr.toxml(newScope(nil))
 }
 
 func (xr *XMLDocument) setParent(n XMLNode) {
@@ -584,15 +792,55 @@ func (xr XMLDocument) GetID() int {
 }
 
 // toxml returns the XML representation of the document.
-func (xr *XMLDocument) toxml(namespacePrinted map[string]bool) string {
+func (xr *XMLDocument) toxml(scope nsScope) string {
 	var sb strings.Builder
 	for _, v := range xr.children {
-		sb.WriteString(v.toxml(namespacePrinted))
+		sb.WriteString(v.toxml(scope))
 	}
 	return sb.String()
 }
 
+// lookupNamespace returns the namespace URI for the prefix of an attribute.
+// Like encoding/xml, it returns the prefix itself if that is not declared.
+func lookupNamespace(namespaces map[string]string, prefix string) string {
+	if prefix == "xml" {
+		return xmlNamespace
+	}
+	if uri, ok := namespaces[prefix]; ok {
+		return uri
+	}
+	return prefix
+}
+
+// checkEndElement returns an error if name does not close the innermost open
+// element. Decoder.RawToken leaves this check to the caller. The names are
+// the lexical ones, with the prefix in Space.
+func checkEndElement(open []xml.Name, name xml.Name) error {
+	if len(open) == 0 {
+		return fmt.Errorf("unexpected end element </%s>", name.Local)
+	}
+	start := open[len(open)-1]
+	if start.Local != name.Local {
+		return fmt.Errorf("element <%s> closed by </%s>", start.Local, name.Local)
+	}
+	if start.Space != name.Space {
+		return fmt.Errorf("element <%s> in space %s closed by </%s> in space %s",
+			start.Local, spaceName(start.Space), name.Local, spaceName(name.Space))
+	}
+	return nil
+}
+
+func spaceName(space string) string {
+	if space == "" {
+		return `""`
+	}
+	return space
+}
+
 // Parse reads the XML file from r. r is not closed.
+//
+// The prefixes of elements and attributes are those used in the document.
+// Undeclared prefixes are not an error.
 func Parse(r io.Reader) (*XMLDocument, error) {
 	var err error
 	var tok xml.Token
@@ -603,10 +851,19 @@ func Parse(r io.Reader) (*XMLDocument, error) {
 	cur = doc
 	dec := xml.NewDecoder(r)
 	dec.CharsetReader = charsetReader
+	var open []xml.Name // names of the open elements, with the prefix in Space
+	syntaxError := func(msg string) error {
+		line, _ := dec.InputPos()
+		return &xml.SyntaxError{Msg: msg, Line: line}
+	}
 
 	for {
-		tok, err = dec.Token()
+		// Token would replace the prefixes by the namespace URIs.
+		tok, err = dec.RawToken()
 		if err == io.EOF {
+			if len(open) > 0 {
+				return nil, syntaxError("unexpected EOF")
+			}
 			break
 		}
 		if err != nil {
@@ -623,22 +880,26 @@ func Parse(r io.Reader) (*XMLDocument, error) {
 			}
 			tmp.Line, tmp.Pos = dec.InputPos()
 			tmp.Name = v.Name.Local
+			tmp.Prefix = v.Name.Space
 			tmp.Parent = cur
 
 			for _, att := range v.Attr {
-				if att.Name.Local == "xmlns" {
+				if att.Name.Space == "" && att.Name.Local == "xmlns" {
 					tmp.Namespaces[""] = att.Value
 				} else if att.Name.Space == "xmlns" {
 					tmp.Namespaces[att.Name.Local] = att.Value
-				} else {
-					tmp.attributes = append(tmp.attributes, att)
 				}
 			}
-
-			for prefix, ns := range tmp.Namespaces {
-				if v.Name.Space == ns {
-					tmp.Prefix = prefix
+			// The declarations apply to all attributes, also to those before.
+			for _, att := range v.Attr {
+				prefix := att.Name.Space
+				if prefix == "xmlns" || prefix == "" && att.Name.Local == "xmlns" {
+					continue
 				}
+				if prefix != "" {
+					att.Name.Space = lookupNamespace(tmp.Namespaces, prefix)
+				}
+				tmp.attributes = append(tmp.attributes, attribute{Attr: att, prefix: prefix})
 			}
 
 			if c, ok := cur.(Appender); ok {
@@ -646,6 +907,7 @@ func Parse(r io.Reader) (*XMLDocument, error) {
 			}
 			cur = tmp
 			eltstack = append(eltstack, cur)
+			open = append(open, v.Name)
 		case xml.CharData:
 			// Skip whitespace-only text nodes at the document level —
 			// only elements, PIs, and comments are allowed as document children.
@@ -673,6 +935,10 @@ func Parse(r io.Reader) (*XMLDocument, error) {
 				c.Append(cmt)
 			}
 		case xml.EndElement:
+			if err := checkEndElement(open, v.Name); err != nil {
+				return nil, syntaxError(err.Error())
+			}
+			open = open[:len(open)-1]
 			cur, eltstack = eltstack[len(eltstack)-2], eltstack[:len(eltstack)-1]
 		}
 	}
