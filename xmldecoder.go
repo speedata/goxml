@@ -544,6 +544,71 @@ func (st *startTag) bind(prefix, uri string) string {
 }
 
 func (elt *Element) toxml(scope nsScope) string {
+	tag, inner := elt.startTag(scope)
+	var sb strings.Builder
+	sb.WriteByte('<')
+	sb.WriteString(tag.Name)
+	for _, list := range [][]xml.Attr{tag.Namespaces, tag.Attributes} {
+		for _, att := range list {
+			sb.WriteByte(' ')
+			sb.WriteString(att.Name.Local)
+			sb.WriteString("=\"")
+			sb.WriteString(EscapeAttr(att.Value))
+			sb.WriteByte('"')
+		}
+	}
+	if len(elt.children) == 0 {
+		sb.WriteString(" />")
+		return sb.String()
+	}
+	sb.WriteString(">")
+	for _, child := range elt.children {
+		sb.WriteString(child.toxml(inner))
+	}
+	sb.WriteString("</")
+	sb.WriteString(tag.Name)
+	sb.WriteByte('>')
+	return sb.String()
+}
+
+// NamespaceScope holds the namespace bindings that are in effect at one point
+// of a serialization. Use it with Element.StartTag to write XML with an own
+// serializer. A NamespaceScope is not changed by StartTag and may be used for
+// any number of siblings.
+type NamespaceScope struct {
+	scope nsScope
+}
+
+// NewNamespaceScope returns the scope for serializing nodes whose parent is
+// parent, without writing parent and its ancestors. Bindings of these
+// ancestors are declared where the output needs them. parent may be nil or a
+// document, then no bindings are in effect except the one of the prefix xml.
+func NewNamespaceScope(parent XMLNode) NamespaceScope {
+	return NamespaceScope{scope: newScope(parent)}
+}
+
+// StartTag describes the start tag of an element as ToXML writes it. All names
+// are qualified names as they appear in the output; values are not escaped.
+type StartTag struct {
+	// Name is the element name, with prefix if there is one.
+	Name string
+	// Namespaces are the namespace declarations ("xmlns" or "xmlns:prefix"),
+	// sorted by prefix.
+	Namespaces []xml.Attr
+	// Attributes are the other attributes in document order.
+	Attributes []xml.Attr
+}
+
+// StartTag returns the start tag of elt written inside scope, with the
+// namespace declarations that are needed there, and the scope for the
+// children of elt.
+func (elt *Element) StartTag(scope NamespaceScope) (StartTag, NamespaceScope) {
+	tag, inner := elt.startTag(scope.scope)
+	return tag, NamespaceScope{scope: inner}
+}
+
+// startTag returns the start tag of elt inside scope and the scope inside elt.
+func (elt *Element) startTag(scope nsScope) (StartTag, nsScope) {
 	eltname := elt.Name
 	if elt.Prefix != "" {
 		eltname = elt.Prefix + ":" + eltname
@@ -574,41 +639,21 @@ func (elt *Element) toxml(scope nsScope) string {
 		}
 	}
 
-	var sb strings.Builder
-	sb.WriteByte('<')
-	sb.WriteString(eltname)
+	tag := StartTag{Name: eltname}
 	// Sort namespace prefixes for deterministic output.
 	for _, prefix := range slices.Sorted(maps.Keys(st.added)) {
-		if prefix == "" {
-			sb.WriteString(" xmlns=\"")
-		} else {
-			sb.WriteString(" xmlns:" + prefix + "=\"")
+		name := "xmlns"
+		if prefix != "" {
+			name = "xmlns:" + prefix
 		}
-		sb.WriteString(EscapeAttr(st.added[prefix]))
-		sb.WriteByte('"')
+		tag.Namespaces = append(tag.Namespaces, xml.Attr{Name: xml.Name{Local: name}, Value: st.added[prefix]})
 	}
 	for i, att := range elt.attributes {
-		if attnames[i] == "" {
-			continue
+		if attnames[i] != "" {
+			tag.Attributes = append(tag.Attributes, xml.Attr{Name: xml.Name{Local: attnames[i]}, Value: att.Value})
 		}
-		sb.WriteByte(' ')
-		sb.WriteString(attnames[i])
-		sb.WriteString("=\"")
-		sb.WriteString(EscapeAttr(att.Value))
-		sb.WriteByte('"')
 	}
-	if len(elt.children) == 0 {
-		sb.WriteString(" />")
-		return sb.String()
-	}
-	sb.WriteString(">")
-	for _, child := range elt.children {
-		sb.WriteString(child.toxml(st.scope))
-	}
-	sb.WriteString("</")
-	sb.WriteString(eltname)
-	sb.WriteByte('>')
-	return sb.String()
+	return tag, st.scope
 }
 
 // CharData is a string

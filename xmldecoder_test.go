@@ -440,6 +440,60 @@ func TestNamespacePartOfTree(t *testing.T) {
 	}
 }
 
+// writeWithStartTag is a serializer outside of goxml that writes elements with
+// StartTag.
+func writeWithStartTag(sb *strings.Builder, n XMLNode, scope NamespaceScope) {
+	elt, ok := n.(*Element)
+	if !ok {
+		for _, child := range n.Children() {
+			writeWithStartTag(sb, child, scope)
+		}
+		if cd, ok := n.(CharData); ok {
+			sb.WriteString(EscapeText(cd.Contents))
+		}
+		return
+	}
+	tag, inner := elt.StartTag(scope)
+	sb.WriteString("<" + tag.Name)
+	for _, att := range append(tag.Namespaces, tag.Attributes...) {
+		sb.WriteString(" " + att.Name.Local + `="` + EscapeAttr(att.Value) + `"`)
+	}
+	if len(elt.Children()) == 0 {
+		sb.WriteString(" />")
+		return
+	}
+	sb.WriteString(">")
+	for _, child := range elt.Children() {
+		writeWithStartTag(sb, child, inner)
+	}
+	sb.WriteString("</" + tag.Name + ">")
+}
+
+func TestStartTag(t *testing.T) {
+	for _, tc := range namespaceTests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range repeat {
+				var sb strings.Builder
+				writeWithStartTag(&sb, parseString(t, tc.input), NewNamespaceScope(nil))
+				if got := sb.String(); got != tc.want {
+					t.Fatalf("StartTag(%s)\n got %s\nwant %s", tc.input, got, tc.want)
+				}
+			}
+		})
+	}
+
+	// A part of a tree declares the bindings of the ancestors it needs.
+	root, err := parseString(t, `<r xmlns:p="u"><p:a p:x="1"/></r>`).Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sb strings.Builder
+	writeWithStartTag(&sb, root.Children()[0], NewNamespaceScope(root))
+	if got, want := sb.String(), `<p:a xmlns:p="u" p:x="1" />`; got != want {
+		t.Errorf("part of a tree: got %s, want %s", got, want)
+	}
+}
+
 func BenchmarkParse_Small(b *testing.B) {
 	data := smallXML
 	b.ResetTimer()
