@@ -173,6 +173,7 @@ func (a Attribute) toxml(scope nsScope) string {
 type attribute struct {
 	xml.Attr
 	prefix string
+	id     int // ID of the Attribute that Element.Attributes returns
 }
 
 // split returns the prefix and the local part of the attribute name.
@@ -350,6 +351,7 @@ func (elt *Element) appendAttribute(a *Attribute) {
 			return
 		}
 	}
+	attr.id = newID()
 	elt.attributes = append(elt.attributes, attr)
 }
 
@@ -412,21 +414,27 @@ func (elt *Element) SetAttribute(attr xml.Attr) {
 			attr.Name.Local = prefix + ":" + attr.Name.Local
 		}
 	}
-	newAttributes = append(newAttributes, attribute{Attr: attr})
+	newAttributes = append(newAttributes, attribute{Attr: attr, id: newID()})
 	elt.attributes = newAttributes
 	elt.attrCache = nil // invalidate cache
 }
 
-// Attributes returns all attributes for this element.
-// Attribute objects are cached so they have stable IDs across calls.
+// Attributes returns all attributes for this element. An attribute keeps its ID
+// as long as it belongs to the element. The parser gives the attributes IDs
+// between the ID of the element and those of its children, so that the IDs
+// follow the document order.
 func (elt *Element) Attributes() []*Attribute {
 	if elt.attrCache != nil {
 		return elt.attrCache
 	}
 	var attribs []*Attribute
-	for _, xmlattr := range elt.attributes {
+	for i, xmlattr := range elt.attributes {
+		if xmlattr.id == 0 {
+			xmlattr.id = newID()
+			elt.attributes[i].id = xmlattr.id
+		}
 		attr := &Attribute{
-			ID:        newID(),
+			ID:        xmlattr.id,
 			Name:      xmlattr.Name.Local,
 			Value:     xmlattr.Value,
 			Namespace: xmlattr.Name.Space,
@@ -995,7 +1003,7 @@ func Parse(r io.Reader) (*XMLDocument, error) {
 				if prefix != "" {
 					att.Name.Space = lookupNamespace(tmp.Namespaces, prefix)
 				}
-				tmp.attributes = append(tmp.attributes, attribute{Attr: att, prefix: prefix})
+				tmp.attributes = append(tmp.attributes, attribute{Attr: att, prefix: prefix, id: newID()})
 			}
 
 			if c, ok := cur.(Appender); ok {

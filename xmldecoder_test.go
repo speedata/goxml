@@ -643,3 +643,59 @@ func BenchmarkAttributes(b *testing.B) {
 		}
 	}
 }
+
+// TestAttributeDocumentOrder checks that the attributes of an element come
+// after the element and before its children in document order.
+func TestAttributeDocumentOrder(t *testing.T) {
+	doc, err := Parse(strings.NewReader(`<r a="1" b="2"><c d="3"/>text</r>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := doc.Root()
+	c := r.Children()[0].(*Element)
+	text := r.Children()[1]
+	// Ask for the attributes of the child first, as an XPath step would.
+	nodes := SortByDocumentOrder{text, c.Attributes()[0], c, r.Attributes()[1], r.Attributes()[0], r}
+	nodes = nodes.SortAndEliminateDuplicates()
+	var got []string
+	for _, n := range nodes {
+		switch t := n.(type) {
+		case *Element:
+			got = append(got, t.Name)
+		case *Attribute:
+			got = append(got, "@"+t.Name)
+		default:
+			got = append(got, "text")
+		}
+	}
+	if want := []string{"r", "@a", "@b", "c", "@d", "text"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// TestAttributeIDsStable checks that changing the attributes of an element
+// keeps the IDs of the attributes that stay.
+func TestAttributeIDsStable(t *testing.T) {
+	doc, err := Parse(strings.NewReader(`<r a="1" b="2"/>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := doc.Root()
+	idA, idB := r.Attributes()[0].ID, r.Attributes()[1].ID
+	r.SetAttribute(xml.Attr{Name: xml.Name{Local: "c"}, Value: "3"})
+	r.Append(Attribute{Name: "b", Value: "changed"})
+	r.Append(Attribute{Name: "d", Value: "4"})
+	attrs := r.Attributes()
+	if len(attrs) != 4 {
+		t.Fatalf("got %d attributes, want 4", len(attrs))
+	}
+	if attrs[0].ID != idA || attrs[1].ID != idB {
+		t.Errorf("IDs changed from %d, %d to %d, %d", idA, idB, attrs[0].ID, attrs[1].ID)
+	}
+	if attrs[1].Value != "changed" {
+		t.Errorf("b = %q, want changed", attrs[1].Value)
+	}
+	if !(idB < attrs[2].ID && attrs[2].ID < attrs[3].ID) {
+		t.Errorf("new attributes have IDs %d, %d, want increasing after %d", attrs[2].ID, attrs[3].ID, idB)
+	}
+}
