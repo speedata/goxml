@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -491,6 +492,91 @@ func TestStartTag(t *testing.T) {
 	writeWithStartTag(&sb, root.Children()[0], NewNamespaceScope(root))
 	if got, want := sb.String(), `<p:a xmlns:p="u" p:x="1" />`; got != want {
 		t.Errorf("part of a tree: got %s, want %s", got, want)
+	}
+}
+
+func isBlankText(n XMLNode) bool {
+	cd, ok := n.(CharData)
+	return ok && strings.Trim(cd.Contents, " \t\r\n") == ""
+}
+
+func isComment(n XMLNode) bool {
+	_, ok := n.(Comment)
+	return ok
+}
+
+func TestRemoveChildren(t *testing.T) {
+	never := func(XMLNode) bool { return false }
+	always := func(XMLNode) bool { return true }
+	testdata := []struct {
+		name    string
+		input   string
+		remove  func(XMLNode) bool
+		removed int
+		want    string
+	}{
+		{"whitespace", "<r>\n  <a>1</a>\n  <b> </b>\n</r>", isBlankText, 3, "<r><a>1</a><b> </b></r>"},
+		{"merge text", "<r>x<!--c-->y</r>", isComment, 1, "<r>xy</r>"},
+		{"merge several", "<r><!--c-->x<!--c--><!--c-->y<!--c-->z<a />w<!--c--></r>", isComment, 5, "<r>xyz<a />w</r>"},
+		{"nothing", "<r>x<a />y</r>", never, 0, "<r>x<a />y</r>"},
+		{"all", "<r>x<a />y</r>", always, 3, "<r />"},
+		{"no children", "<r/>", always, 0, "<r />"},
+	}
+	for _, tc := range testdata {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := parseString(t, tc.input)
+			root, err := doc.Root()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := root.RemoveChildren(tc.remove); got != tc.removed {
+				t.Errorf("removed %d children, want %d", got, tc.removed)
+			}
+			if got := doc.ToXML(); got != tc.want {
+				t.Errorf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoveChildrenKeepsIDs(t *testing.T) {
+	root, err := parseString(t, "<r> <a/> x<!--c-->y <b/> </r>").Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := slices.Clone(root.Children()) // " ", a, " x", comment, "y ", b, " "
+	removed := root.RemoveChildren(func(n XMLNode) bool { return isBlankText(n) || isComment(n) })
+	if removed != 3 {
+		t.Errorf("removed %d children, want 3", removed)
+	}
+	var got []int
+	for _, n := range root.Children() {
+		got = append(got, n.GetID())
+	}
+	want := []int{before[1].GetID(), before[2].GetID(), before[5].GetID()}
+	if !slices.Equal(got, want) {
+		t.Errorf("got IDs %v, want %v", got, want)
+	}
+}
+
+func TestRemoveChildrenParent(t *testing.T) {
+	root, err := parseString(t, "<r><a/><b/><c/></r>").Root()
+	if err != nil {
+		t.Fatal(err)
+	}
+	children := slices.Clone(root.Children())
+	a, b, c := children[0].(*Element), children[1].(*Element), children[2].(*Element)
+	other := NewElement()
+	other.Append(b) // moved, but still a child of root
+	root.RemoveChildren(func(n XMLNode) bool { return n != XMLNode(c) })
+	if a.Parent != nil {
+		t.Errorf("parent of the removed element is %v, want nil", a.Parent)
+	}
+	if b.Parent != XMLNode(other) {
+		t.Error("the element moved to another parent lost it")
+	}
+	if c.Parent != XMLNode(root) {
+		t.Error("the remaining element lost its parent")
 	}
 }
 

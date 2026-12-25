@@ -282,6 +282,57 @@ func (elt *Element) Children() []XMLNode {
 	return elt.children
 }
 
+// RemoveChildren removes the children of elt for which remove returns true
+// and returns how many it removed. remove is called once for each child, in
+// order, and must not change elt. The remaining children keep their order and
+// IDs. Text nodes that become adjacent are merged into one, which has the ID
+// of the first.
+//
+// The children are removed in place, so a slice returned by Children before is
+// no longer valid. If nothing is removed, elt is not written to.
+func (elt *Element) RemoveChildren(remove func(XMLNode) bool) int {
+	first := slices.IndexFunc(elt.children, remove)
+	if first < 0 {
+		return 0
+	}
+	removed := 0
+	kept := elt.children[:first]
+	for i, child := range elt.children[first:] {
+		// remove has already been called for the first one.
+		if i == 0 || remove(child) {
+			removed++
+			// The node may have been appended to another element since.
+			if c, ok := child.(*Element); ok && c.Parent == XMLNode(elt) {
+				c.Parent = nil
+			}
+			continue
+		}
+		if l := len(kept); l > 0 {
+			if prev, ok := textNode(kept[l-1]); ok {
+				if cur, ok := textNode(child); ok {
+					kept[l-1] = CharData{ID: prev.ID, Contents: prev.Contents + cur.Contents}
+					continue
+				}
+			}
+		}
+		kept = append(kept, child)
+	}
+	clear(elt.children[len(kept):]) // let the garbage collector free the nodes
+	elt.children = kept
+	return removed
+}
+
+// textNode returns n as CharData if it is a text node.
+func textNode(n XMLNode) (CharData, bool) {
+	switch t := n.(type) {
+	case CharData:
+		return t, true
+	case *CharData:
+		return *t, true
+	}
+	return CharData{}, false
+}
+
 // appendAttribute adds a to the attributes of elt or changes the value of the
 // attribute with the same name.
 func (elt *Element) appendAttribute(a *Attribute) {
